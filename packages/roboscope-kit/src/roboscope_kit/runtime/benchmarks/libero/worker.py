@@ -7,7 +7,9 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import importlib.util
 import os
+import sys
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -22,6 +24,14 @@ from roboscope_kit.runtime.benchmark.video import VIDEO_MODES, AsyncVideoWriter,
 
 from ..mujoco_egl import select_mujoco_egl_device
 from .camera import ChunkCameraGate
+from .replay import (
+    capture_final_state,
+    diagnostic_reasons_for_payload,
+    load_action_tape,
+    load_init_state,
+    parse_action_tape_payload,
+    parse_init_state_payload,
+)
 from .reset_history import ResetHistory, property_samplers, reset_outcome, set_reset_count
 from .trace import LiberoEpisodeTracer
 
@@ -158,10 +168,15 @@ class PolicyActionQueue:
             self.encoding = getattr(client, "encoding", None)
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--worker-id", type=int, required=True)
-    parser.add_argument("--policy-socket", type=Path, required=True)
+    parser.add_argument(
+        "--policy-socket",
+        type=Path,
+        default=None,
+        help="Unix socket of the Policy Server; omit for Policy-free action-tape replay",
+    )
     parser.add_argument("--suite", required=True)
     parser.add_argument(
         "--max-steps",
@@ -209,6 +224,11 @@ def parse_args() -> argparse.Namespace:
         help="skip unconsumed RGB renders inside settle and action chunks",
     )
     parser.add_argument(
+        "--no-render",
+        action="store_true",
+        help="run headless ControlEnv without offscreen camera rendering (diagnostic tape replay only)",
+    )
+    parser.add_argument(
         "--interactive-policy",
         action="store_true",
         help="enable interactive EpisodeControl (wait/observe/finish) and state-only steps",
@@ -225,13 +245,15 @@ def parse_args() -> argparse.Namespace:
         default=(LIBERO_ENV_RESOLUTION, LIBERO_ENV_RESOLUTION),
         help="wrist render size as HEIGHTxWIDTH",
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.max_steps is None:
         if args.suite not in MAX_STEPS:
             parser.error(f"--max-steps is required for suite {args.suite!r}")
         args.max_steps = MAX_STEPS[args.suite]
     if args.max_steps < 1:
         parser.error("--max-steps must be positive")
+    if args.settle_steps < 0:
+        parser.error("--settle-steps cannot be negative")
     if args.video_mode is None:
         args.video_mode = "all" if args.video_dir is not None else "none"
     if args.video_mode != "none" and args.video_dir is None:
@@ -240,6 +262,15 @@ def parse_args() -> argparse.Namespace:
         parser.error("--max-videos must be positive")
     if args.repeats < 1:
         parser.error("--repeats must be positive")
+    if args.no_render:
+        if args.video_mode != "none":
+            parser.error("--no-render cannot be combined with episode video recording")
+        if args.chunk_camera_rendering:
+            parser.error("--no-render cannot be combined with --chunk-camera-rendering")
+        if args.interactive_policy:
+            parser.error("--no-render cannot be combined with --interactive-policy")
+        if args.policy_socket is not None:
+            parser.error("--no-render cannot be combined with --policy-socket")
     return args
 
 
@@ -384,6 +415,30 @@ def _state_vector(observation: dict, name: str, expected: int) -> np.ndarray:
     return value
 
 
+def _disable_robosuite_gl() -> None:
+    """Disable MuJoCo/robosuite OpenGL initialization before importing LIBERO in --no-render mode."""
+
+    os.environ["MUJOCO_GL"] = "disabled"
+    if "robosuite.macros" in sys.modules:
+        sys.modules["robosuite.macros"].MUJOCO_GPU_RENDERING = False
+        return
+    if "robosuite" in sys.modules:
+        return
+    spec = importlib.util.find_spec("robosuite")
+    if spec is None or not spec.submodule_search_locations:
+        return
+    macros_path = Path(spec.submodule_search_locations[0]) / "macros.py"
+    if not macros_path.is_file():
+        return
+    macros_spec = importlib.util.spec_from_file_location("robosuite.macros", str(macros_path))
+    if macros_spec is None or macros_spec.loader is None:
+        return
+    macros_module = importlib.util.module_from_spec(macros_spec)
+    macros_spec.loader.exec_module(macros_module)
+    macros_module.MUJOCO_GPU_RENDERING = False
+    sys.modules["robosuite.macros"] = macros_module
+
+
 def create_task_runtime(
     task_suite: object,
     task_id: int,
@@ -394,30 +449,46 @@ def create_task_runtime(
         (LIBERO_ENV_RESOLUTION, LIBERO_ENV_RESOLUTION),
     ),
     history_dir: Path | None = None,
+    *,
+    no_render: bool = False,
 ) -> TaskRuntime:
     from libero.libero import get_libero_path
-    from libero.libero.envs import OffScreenRenderEnv
 
     task = task_suite.get_task(task_id)
     task_bddl_file = Path(get_libero_path("bddl_files")) / task.problem_folder / task.bddl_file
     canonical = (LIBERO_ENV_RESOLUTION, LIBERO_ENV_RESOLUTION)
 
-    def make_env() -> object:
-        if all(size == canonical for size in image_sizes):
-            env = OffScreenRenderEnv(
+    if no_render:
+        from libero.libero.envs.env_wrapper import ControlEnv
+
+        def make_env() -> object:
+            env = ControlEnv(
                 bddl_file_name=str(task_bddl_file),
-                camera_heights=LIBERO_ENV_RESOLUTION,
-                camera_widths=LIBERO_ENV_RESOLUTION,
+                use_camera_obs=False,
+                has_renderer=False,
+                has_offscreen_renderer=False,
             )
-        else:
-            env = OffScreenRenderEnv(
-                bddl_file_name=str(task_bddl_file),
-                camera_names=[camera for _feature, camera in LIBERO_CAMERAS],
-                camera_heights=[height for height, _width in image_sizes],
-                camera_widths=[width for _height, width in image_sizes],
-            )
-        env.seed(seed)
-        return env
+            env.seed(seed)
+            return env
+    else:
+        from libero.libero.envs import OffScreenRenderEnv
+
+        def make_env() -> object:
+            if all(size == canonical for size in image_sizes):
+                env = OffScreenRenderEnv(
+                    bddl_file_name=str(task_bddl_file),
+                    camera_heights=LIBERO_ENV_RESOLUTION,
+                    camera_widths=LIBERO_ENV_RESOLUTION,
+                )
+            else:
+                env = OffScreenRenderEnv(
+                    bddl_file_name=str(task_bddl_file),
+                    camera_names=[camera for _feature, camera in LIBERO_CAMERAS],
+                    camera_heights=[height for height, _width in image_sizes],
+                    camera_widths=[width for _height, width in image_sizes],
+                )
+            env.seed(seed)
+            return env
 
     env = make_env()
     # LIBERO-Pro keeps the original BDDL file names while its perturbed (:language ...) differs, so
@@ -538,7 +609,7 @@ def set_delta_control(env: object, use_delta: bool) -> None:
 
 def run_episode(
     runtime: TaskRuntime,
-    policy: PolicyActionQueue,
+    policy: PolicyActionQueue | None,
     episode_index: int,
     *,
     max_steps: int,
@@ -550,24 +621,48 @@ def run_episode(
     camera_counters: dict[str, int] | None = None,
     tracer: LiberoEpisodeTracer | None = None,
     replay_counters: dict[str, float] | None = None,
+    init_state: np.ndarray | None = None,
+    action_tape: np.ndarray | None = None,
+    no_render: bool = False,
+    final_state_out: dict[str, Any] | None = None,
 ) -> tuple[bool, int, float, list[np.ndarray]]:
+    if action_tape is None and policy is None:
+        raise ValueError("LIBERO worker requires a Policy or an action_tape")
     episode_id = f"task-{runtime.task_id:04d}-episode-{episode_index:04d}"
-    replayed_resets, reset_replay_s, restored = align_reset_history(runtime, episode_index)
-    if replay_counters is not None:
-        replay_counters["replayed_resets"] += replayed_resets
-        replay_counters["reset_replay_s"] += reset_replay_s
-        replay_counters["restored_reset_histories"] += int(restored)
-    policy.reset(
-        EpisodeContext(
-            episode_id=episode_id,
-            task_id=str(runtime.task_id),
-            metadata={"episode_index": episode_index, "instruction": runtime.task_description},
+    if init_state is None:
+        replayed_resets, reset_replay_s, restored = align_reset_history(runtime, episode_index)
+        if replay_counters is not None:
+            replay_counters["replayed_resets"] += replayed_resets
+            replay_counters["reset_replay_s"] += reset_replay_s
+            replay_counters["restored_reset_histories"] += int(restored)
+    elif runtime.resets != 0 and (runtime.history is not None or runtime.make_env is not None):
+        # Align custom-state replays to reset 0 so fixture placement matches a freshly seeded env.
+        replayed_resets, reset_replay_s, restored = align_reset_history(runtime, 0)
+        if replay_counters is not None:
+            replay_counters["replayed_resets"] += replayed_resets
+            replay_counters["reset_replay_s"] += reset_replay_s
+            replay_counters["restored_reset_histories"] += int(restored)
+
+    uses_policy = action_tape is None
+    if uses_policy:
+        assert policy is not None
+        policy.reset(
+            EpisodeContext(
+                episode_id=episode_id,
+                task_id=str(runtime.task_id),
+                metadata={"episode_index": episode_index, "instruction": runtime.task_description},
+            )
         )
-    )
     final_success = False
     final_steps = 0
 
+    def _record_final_state(obs: dict) -> None:
+        if final_state_out is not None:
+            final_state_out.clear()
+            final_state_out.update(capture_final_state(runtime.env, obs))
+
     def _close_episode() -> None:
+        assert policy is not None
         try:
             if interactive:
                 policy.episode_outcome(
@@ -579,7 +674,8 @@ def run_episode(
     primary: BaseException | None = None
     try:
         _reset(runtime)
-        observation = runtime.env.set_init_state(runtime.initial_states[episode_index])
+        state_to_load = runtime.initial_states[episode_index] if init_state is None else init_state
+        observation = runtime.env.set_init_state(state_to_load)
         if tracer is not None:
             tracer.start(observation)
         # Frames are kept by reference, as rendered; only a video that is kept is flipped and encoded.
@@ -596,8 +692,8 @@ def run_episode(
         # Videos keep the camera gate: with it, a video holds the frames rendered for policy requests.
         # LIBERO-Plus sensor-noise tasks apply corruptions inside env.step() after _sensor() runs, so
         # interactive mode skips camera gating whenever env.noise is non-zero to preserve noise frames.
-        interactive_gate = interactive and not bool(getattr(runtime.env, "noise", 0))
-        gate_enabled = (chunk_camera_rendering or interactive_gate) and tracer is None
+        interactive_gate = interactive and uses_policy and not bool(getattr(runtime.env, "noise", 0))
+        gate_enabled = (not no_render) and (chunk_camera_rendering or interactive_gate) and tracer is None
         cameras = ChunkCameraGate()
         recorded_renders = -1
         try:
@@ -609,6 +705,7 @@ def run_episode(
                     if task_done or runtime.env.env.done:
                         if tracer is not None:
                             tracer.start(observation)
+                        _record_final_state(observation)
                         final_success = bool(task_done)
                         final_steps = 0
                         return final_success, 0, time.perf_counter() - started, frames
@@ -618,6 +715,31 @@ def run_episode(
                 if tracer is not None:
                     tracer.start(observation)
 
+                if action_tape is not None:
+                    tape_steps = min(max_steps, int(action_tape.shape[0]))
+                    for action_step in range(tape_steps):
+                        if (
+                            save_frames
+                            and not no_render
+                            and (not gate_enabled or cameras.renders != recorded_renders)
+                        ):
+                            recorder.append(observation["agentview_image"])
+                            recorded_renders = cameras.renders
+                        action = action_tape[action_step].copy()
+                        observation, _reward, task_done, _info = runtime.env.step(action)
+                        if tracer is not None:
+                            tracer.record(action_step, action, observation, False)
+                        if task_done or runtime.env.env.done:
+                            _record_final_state(observation)
+                            final_success = bool(task_done)
+                            final_steps = action_step + 1
+                            return final_success, final_steps, time.perf_counter() - started, frames
+                    _record_final_state(observation)
+                    final_success = False
+                    final_steps = tape_steps
+                    return False, tape_steps, time.perf_counter() - started, frames
+
+                assert policy is not None
                 if interactive:
                     action_step = 0
                     need_images = True
@@ -671,8 +793,10 @@ def run_episode(
                                 done = True
                                 break
                         if done:
+                            _record_final_state(observation)
                             return final_success, final_steps, time.perf_counter() - started, frames
                         need_images = observe_after
+                    _record_final_state(observation)
                     final_success = False
                     final_steps = action_step
                     return final_success, final_steps, time.perf_counter() - started, frames
@@ -695,6 +819,7 @@ def run_episode(
                             getattr(policy, "last_inferred", False),
                         )
                     if task_done or runtime.env.env.done:
+                        _record_final_state(observation)
                         final_success = bool(task_done)
                         final_steps = action_step + 1
                         return final_success, final_steps, time.perf_counter() - started, frames
@@ -703,6 +828,7 @@ def run_episode(
                 camera_counters["camera_renders"] += cameras.renders
                 camera_counters["camera_renders_skipped"] += cameras.skipped
 
+        _record_final_state(observation)
         final_success = False
         final_steps = max_steps
         return False, max_steps, time.perf_counter() - started, frames
@@ -710,57 +836,124 @@ def run_episode(
         primary = exc
         raise
     finally:
-        if interactive:
-            if primary is not None:
-                try:
+        if uses_policy and policy is not None:
+            if interactive:
+                if primary is not None:
+                    try:
+                        _close_episode()
+                    except BaseException as cleanup:
+                        raise primary from cleanup
+                else:
                     _close_episode()
-                except BaseException as cleanup:
-                    raise primary from cleanup
             else:
-                _close_episode()
-        else:
-            policy.end_episode()
+                policy.end_episode()
 
 
 def run_chunk(
     args: argparse.Namespace,
     item: WorkItem,
     runtime: TaskRuntime,
-    policy: PolicyActionQueue,
+    policy: PolicyActionQueue | None,
     videos: AsyncVideoWriter | None = None,
 ) -> WorkResult:
     records: list[EvaluationRecord] = []
     started = time.perf_counter()
-    inference_wait_before = policy.inference_wait_s
+    inference_wait_before = policy.inference_wait_s if policy is not None else 0.0
     camera_counters = {"camera_renders": 0, "camera_renders_skipped": 0}
     replay_totals = {"replayed_resets": 0, "reset_replay_s": 0.0, "restored_reset_histories": 0}
-    start_episode = int(item.payload["start_episode"])
-    num_trials = int(item.payload["num_trials"])
+    no_render = bool(getattr(args, "no_render", False))
+    diagnostic_reasons = diagnostic_reasons_for_payload(item.payload, no_render=no_render)
+    is_diagnostic = bool(diagnostic_reasons)
+
+    init_state_spec = (
+        parse_init_state_payload(item.payload["init_state"])
+        if item.payload.get("init_state") is not None
+        else None
+    )
+    init_state_array = load_init_state(init_state_spec) if init_state_spec is not None else None
+    action_tape_spec = (
+        parse_action_tape_payload(item.payload["action_tape"])
+        if item.payload.get("action_tape") is not None
+        else None
+    )
+    action_tape_array = load_action_tape(action_tape_spec) if action_tape_spec is not None else None
+
+    if action_tape_array is None and policy is None:
+        raise ValueError(
+            f"work item {item.item_id} has no action_tape and worker has no --policy-socket"
+        )
+    if no_render and action_tape_array is None:
+        raise ValueError(
+            f"work item {item.item_id} has no action_tape; --no-render requires an action_tape"
+        )
+
+    custom_record_id = item.payload.get("record_id")
+    if custom_record_id is not None and (
+        not isinstance(custom_record_id, str) or not custom_record_id.strip()
+    ):
+        raise ValueError("work item record_id must be a non-empty string")
+
+    if init_state_array is not None or action_tape_array is not None or custom_record_id is not None:
+        start_episode = int(item.payload.get("start_episode", 0))
+        num_trials = int(item.payload.get("num_trials", 1))
+        if num_trials != 1:
+            raise ValueError(
+                "diagnostic replay items with init_state, action_tape, or record_id must have num_trials == 1"
+            )
+    else:
+        start_episode = int(item.payload["start_episode"])
+        num_trials = int(item.payload["num_trials"])
+
+    if "settle_steps" in item.payload and item.payload["settle_steps"] is not None:
+        raw_settle = item.payload["settle_steps"]
+        if type(raw_settle) is not int or raw_settle < 0:
+            raise ValueError(f"work item settle_steps must be a non-negative integer; got {raw_settle!r}")
+        effective_settle_steps = raw_settle
+    else:
+        effective_settle_steps = args.settle_steps
+
+    if "max_steps" in item.payload and item.payload["max_steps"] is not None:
+        raw_max_steps = item.payload["max_steps"]
+        if type(raw_max_steps) is not int or raw_max_steps < 1:
+            raise ValueError(f"work item max_steps must be a positive integer; got {raw_max_steps!r}")
+        effective_max_steps = raw_max_steps
+    else:
+        effective_max_steps = args.max_steps
+
     trace_dir = getattr(args, "trace_dir", None)
     repeats = int(getattr(args, "repeats", 1))
     tracer = LiberoEpisodeTracer(runtime.env) if trace_dir is not None else None
     for episode_index in range(start_episode, start_episode + num_trials):
         for attempt in range(repeats):
             replay = {"replayed_resets": 0, "reset_replay_s": 0.0, "restored_reset_histories": 0}
+            final_state: dict[str, Any] | None = {} if is_diagnostic else None
             if tracer is not None and tracer.control_env is not runtime.env:
                 tracer = LiberoEpisodeTracer(runtime.env)  # The environment was rebuilt.
             success, steps, elapsed_s, frames = run_episode(
                 runtime,
                 policy,
                 episode_index,
-                max_steps=args.max_steps,
-                settle_steps=args.settle_steps,
-                save_frames=videos is not None and videos.records,
+                max_steps=effective_max_steps,
+                settle_steps=effective_settle_steps,
+                save_frames=videos is not None and videos.records and not no_render,
                 absolute_actions=args.action_representation == LIBERO_ABSOLUTE_ACTION,
                 chunk_camera_rendering=args.chunk_camera_rendering,
                 interactive=bool(getattr(args, "interactive_policy", False)),
                 camera_counters=camera_counters,
                 tracer=tracer,
                 replay_counters=replay,
+                init_state=init_state_array,
+                action_tape=action_tape_array,
+                no_render=no_render,
+                final_state_out=final_state,
             )
             for name, value in replay.items():
                 replay_totals[name] += value
-            record_id = f"task-{runtime.task_id:04d}-episode-{episode_index:04d}"
+            record_id = (
+                custom_record_id
+                if custom_record_id is not None
+                else f"task-{runtime.task_id:04d}-episode-{episode_index:04d}"
+            )
             if repeats > 1:
                 record_id += f"-attempt-{attempt:02d}"
             if tracer is not None:
@@ -776,7 +969,8 @@ def run_chunk(
                         "worker_id": args.worker_id,
                         "success": success,
                         "steps_taken": steps,
-                        "max_steps": args.max_steps,
+                        "max_steps": effective_max_steps,
+                        **({"diagnostic": True} if is_diagnostic else {}),
                     },
                 )
             record_metadata: dict[str, object] = {
@@ -789,6 +983,21 @@ def run_chunk(
                 record_metadata["replayed_resets"] = replay["replayed_resets"]
                 record_metadata["reset_replay_s"] = replay["reset_replay_s"]
                 record_metadata["reset_history_restored"] = bool(replay["restored_reset_histories"])
+            if is_diagnostic:
+                record_metadata["diagnostic"] = True
+                record_metadata["diagnostic_reasons"] = list(diagnostic_reasons)
+                record_metadata["settle_steps"] = effective_settle_steps
+                record_metadata["max_steps"] = effective_max_steps
+                record_metadata["no_render"] = no_render
+                if init_state_spec is not None:
+                    record_metadata["init_state_sha256"] = init_state_spec.sha256
+                    record_metadata["init_state_index"] = init_state_spec.index
+                if action_tape_spec is not None and action_tape_array is not None:
+                    record_metadata["action_tape_sha256"] = action_tape_spec.sha256
+                    record_metadata["action_tape_steps"] = int(action_tape_array.shape[0])
+                    record_metadata["action_tape_dtype"] = action_tape_array.dtype.name
+                if final_state:
+                    record_metadata["final_state"] = final_state
             if videos is not None:
                 video = videos.submit(record_id, runtime.task_description, success, frames)
                 if video is not None:
@@ -803,31 +1012,39 @@ def run_chunk(
                     metadata=record_metadata,
                 )
             )
+    result_metadata: dict[str, Any] = {
+        "suite": args.suite,
+        "task_id": runtime.task_id,
+        "task_description": runtime.task_description,
+        "elapsed_s": time.perf_counter() - started,
+        "inference_wait_s": (
+            policy.inference_wait_s - inference_wait_before if policy is not None else 0.0
+        ),
+        "policy_encoding": policy.encoding if policy is not None else None,
+        "chunk_camera_rendering": bool(
+            (not no_render)
+            and (
+                args.chunk_camera_rendering
+                or (
+                    getattr(args, "interactive_policy", False)
+                    and not getattr(runtime.env, "noise", 0)
+                )
+            )
+            and trace_dir is None
+        ),
+        **camera_counters,
+        **replay_totals,
+    }
+    if is_diagnostic:
+        result_metadata["diagnostic"] = True
+        result_metadata["diagnostic_reasons"] = list(diagnostic_reasons)
+        result_metadata["no_render"] = no_render
     return WorkResult(
         item_id=item.item_id,
         group_id=item.group_id,
         worker_id=args.worker_id,
         records=tuple(records),
-        metadata={
-            "suite": args.suite,
-            "task_id": runtime.task_id,
-            "task_description": runtime.task_description,
-            "elapsed_s": time.perf_counter() - started,
-            "inference_wait_s": policy.inference_wait_s - inference_wait_before,
-            "policy_encoding": policy.encoding,
-            "chunk_camera_rendering": bool(
-                (
-                    args.chunk_camera_rendering
-                    or (
-                        getattr(args, "interactive_policy", False)
-                        and not getattr(runtime.env, "noise", 0)
-                    )
-                )
-                and trace_dir is None
-            ),
-            **camera_counters,
-            **replay_totals,
-        },
+        metadata=result_metadata,
     )
 
 
@@ -836,11 +1053,18 @@ def main() -> None:
     if args.poll_interval <= 0:
         raise ValueError("poll-interval must be positive")
     os.environ["TOKENIZERS_PARALLELISM"] = "false"
-    select_mujoco_egl_device()
+    if args.no_render:
+        _disable_robosuite_gl()
+    else:
+        select_mujoco_egl_device()
     from libero.libero import benchmark
 
     task_suite = benchmark.get_benchmark_dict()[args.suite]()
-    policy = PolicyActionQueue(args.policy_socket, interactive=args.interactive_policy)
+    policy = (
+        PolicyActionQueue(args.policy_socket, interactive=args.interactive_policy)
+        if args.policy_socket is not None
+        else None
+    )
     videos = create_video_writer(args)
     runtime: TaskRuntime | None = None
 
@@ -857,6 +1081,7 @@ def main() -> None:
                 args.instruction_source,
                 image_sizes=(args.primary_size, args.wrist_size),
                 history_dir=args.worker_state_dir / "libero-reset-history",
+                no_render=args.no_render,
             )
         return run_chunk(args, item, runtime, policy, videos)
 
