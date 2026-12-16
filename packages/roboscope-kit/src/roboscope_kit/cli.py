@@ -1,7 +1,7 @@
 # Copyright 2026 RoboScope Team
 # SPDX-License-Identifier: Apache-2.0
 
-"""The ``roboscope`` command: evaluate a Policy, check or build a benchmark runtime, merge shards, hosts.
+"""The ``roboscope`` command: evaluate a Policy, replay diagnostics, check or build runtimes, merge, hosts.
 
 ``roboscope`` and ``python -m roboscope_kit`` are the same program. It only assembles arguments: ``eval``
 and ``check`` call the unchanged benchmark runtime (:mod:`roboscope_kit.runtime.benchmark.cli`) with the
@@ -96,6 +96,9 @@ BUILTIN_BENCHMARKS: frozenset[BenchmarkName] = frozenset({BenchmarkName.TOY})
 
 # Benchmarks that read settings from a ``benchmark-config.json`` beside the Policy script.
 CONFIGURED_BENCHMARKS: frozenset[BenchmarkName] = frozenset({BenchmarkName.METAWORLD})
+
+# Benchmarks that currently support `roboscope replay` diagnostic replay.
+REPLAY_BENCHMARKS: tuple[BenchmarkName, ...] = (BenchmarkName.LIBERO,)
 
 # Options of earlier versions and what replaces them, for the error that refuses them.
 REMOVED_OPTIONS = {
@@ -1143,6 +1146,268 @@ def format_total(total: dict[str, Any], count: int) -> str:
 
 
 # ---------------------------------------------------------------------------------------------------------
+# replay
+
+
+@dataclass(frozen=True)
+class ReplayPlan:
+    """Validated inputs for one ``roboscope replay`` diagnostic run."""
+
+    benchmark: BenchmarkName
+    suite: str
+    manifest_path: Path
+    manifest: Any
+    replay_manifest: Any
+    output_dir: Path
+    no_render: bool
+    concurrency: int
+    replicas: int
+    policy: Any | None
+    policy_config_path: Path | None
+    checkpoint: Path | None
+    action_representation: str
+    settle_steps: int | None
+    max_steps: int | None
+    video_mode: str
+    max_videos: int | None
+    trace: bool
+
+
+def plan_replay(args: argparse.Namespace, now: datetime | None = None) -> ReplayPlan:
+    from roboscope_kit.runtime.benchmark.manifest import load_benchmark_manifest
+    from roboscope_kit.runtime.benchmarks.libero.factory import LIBERO_TASK_COUNTS
+    from roboscope_kit.runtime.benchmarks.libero.replay import (
+        LIBERO_ACTION_REPRESENTATIONS,
+        load_replay_manifest,
+    )
+
+    benchmark = BenchmarkName(args.benchmark)
+    if benchmark not in REPLAY_BENCHMARKS:
+        supported = ", ".join(item.value for item in REPLAY_BENCHMARKS)
+        raise UsageError(f"replay is not supported for {benchmark.value}; supported: {supported}")
+    validate_suite(benchmark, args.suite)
+    if args.concurrency < 1:
+        raise UsageError("--concurrency must be positive")
+    if args.replicas is not None and args.replicas < 1:
+        raise UsageError("--replicas must be positive")
+    if args.replicas is not None and args.policy is None:
+        raise UsageError("--replicas requires --policy and --checkpoint")
+    if (args.policy is None) != (args.checkpoint is None):
+        raise UsageError("--policy and --checkpoint must be given together")
+    if args.settle_steps is not None and args.settle_steps < 0:
+        raise UsageError("--settle-steps cannot be negative")
+    if args.max_steps is not None and args.max_steps < 1:
+        raise UsageError("--max-steps must be positive")
+    if args.action_representation not in LIBERO_ACTION_REPRESENTATIONS:
+        supported_actions = ", ".join(LIBERO_ACTION_REPRESENTATIONS)
+        raise UsageError(
+            f"--action-representation must be one of {supported_actions}; got {args.action_representation!r}"
+        )
+    try:
+        check_video_request(benchmark, args.videos, args.max_videos)
+    except ValueError as exc:
+        raise UsageError(str(exc)) from exc
+    video_mode = args.videos or "none"
+    if args.no_render and args.policy is not None:
+        raise UsageError("--no-render cannot be combined with --policy")
+    if args.no_render and video_mode != "none":
+        raise UsageError("--no-render cannot be combined with --videos")
+
+    manifest_path = resolve_manifest(benchmark, args.runtime)
+    try:
+        manifest = load_benchmark_manifest(manifest_path)
+        manifest.validate_request(benchmark, args.suite)
+        replay_manifest = load_replay_manifest(
+            args.replay_manifest,
+            num_tasks=LIBERO_TASK_COUNTS[args.suite],
+            verify_digests=True,
+        )
+    except (ValueError, OSError) as exc:
+        raise UsageError(str(exc)) from exc
+
+    if replay_manifest.requires_policy and args.policy is None:
+        raise UsageError(
+            "replay manifest contains items without action_tape; supply --policy and --checkpoint"
+        )
+
+    policy_config_path: Path | None = None
+    policy = None
+    checkpoint: Path | None = None
+    if args.policy is not None:
+        checkpoint = _absolute(args.checkpoint)
+        if not checkpoint.exists():
+            raise UsageError(f"checkpoint path does not exist: {checkpoint}")
+        policy_config_path = policy_from_args(args, benchmark)
+        try:
+            policy = load_policy_runtime_config(policy_config_path)
+        except ValueError as exc:
+            raise UsageError(f"--policy: {exc}") from exc
+
+    output_dir = (
+        _absolute(args.output_dir)
+        if args.output_dir is not None
+        else default_output_dir(
+            benchmark, f"{args.suite}-replay", now or datetime.now(), Path.cwd() / RUNS_DIR_NAME
+        )
+    )
+    return ReplayPlan(
+        benchmark=benchmark,
+        suite=args.suite,
+        manifest_path=manifest_path,
+        manifest=manifest,
+        replay_manifest=replay_manifest,
+        output_dir=output_dir,
+        no_render=bool(args.no_render),
+        concurrency=int(args.concurrency),
+        replicas=int(args.replicas) if args.replicas is not None else (1 if policy is not None else 0),
+        policy=policy,
+        policy_config_path=policy_config_path,
+        checkpoint=checkpoint,
+        action_representation=args.action_representation,
+        settle_steps=args.settle_steps,
+        max_steps=args.max_steps,
+        video_mode=video_mode,
+        max_videos=args.max_videos,
+        trace=bool(args.trace),
+    )
+
+
+def replay_dry_run_report(plan: ReplayPlan) -> dict[str, Any]:
+    needs_gpu = (
+        not plan.no_render
+        and bool(plan.manifest.defaults.get("requires_gpu", True))
+        and str(plan.manifest.defaults.get("render_backend", "egl")) != "osmesa"
+    )
+    report: dict[str, Any] = {
+        "command": "replay",
+        "diagnostic": True,
+        "official": False,
+        "dry_run": True,
+        "benchmark": plan.benchmark.value,
+        "suite": plan.suite,
+        "kit_version": kit_version(),
+        "python": str(_absolute(sys.executable)),
+        "benchmark_manifest": str(plan.manifest_path),
+        "manifest_sha256": hashlib.sha256(plan.manifest_path.read_bytes()).hexdigest(),
+        "replay_manifest": str(plan.replay_manifest.path),
+        "replay_manifest_sha256": plan.replay_manifest.sha256,
+        "items": len(plan.replay_manifest.items),
+        "requires_policy": plan.replay_manifest.requires_policy,
+        "no_render": plan.no_render,
+        "requires_gpu": needs_gpu,
+        "concurrency": plan.concurrency,
+        "replicas": plan.replicas,
+        "output_dir": str(plan.output_dir),
+        "output_dir_in_use": output_dir_in_use(plan.output_dir),
+        "gpus": [] if plan.no_render else gpu_names(),
+    }
+    if plan.checkpoint is not None:
+        report["checkpoint"] = checkpoint_summary(plan.checkpoint)
+    if plan.policy_config_path is not None:
+        report["policy_config"] = str(plan.policy_config_path)
+    return report
+
+
+def command_replay(args: argparse.Namespace) -> int:
+    from roboscope_kit.runtime.benchmark import cli as runtime_cli
+    from roboscope_kit.runtime.benchmark.adapters import CPU_DEVICE
+    from roboscope_kit.runtime.benchmarks.libero.replay import run_libero_replay
+
+    plan = plan_replay(args)
+    if args.dry_run:
+        print(json.dumps(replay_dry_run_report(plan), sort_keys=True, indent=None if args.json else 2))
+        return EXIT_OK
+
+    needs_gpu = (
+        not plan.no_render
+        and bool(plan.manifest.defaults.get("requires_gpu", True))
+        and str(plan.manifest.defaults.get("render_backend", "egl")) != "osmesa"
+    )
+    if needs_gpu:
+        require_nvidia_driver()
+        gpu_devices = runtime_cli.detect_gpu_devices()
+        if not gpu_devices:
+            raise UsageError("rendered LIBERO replay requires at least one visible GPU")
+    elif plan.no_render:
+        gpu_devices = (CPU_DEVICE,)
+    else:
+        gpu_devices = runtime_cli.detect_gpu_devices() or (CPU_DEVICE,)
+
+    prepare_default_runs_dir(args, "replay")
+    started = time.monotonic()
+    exit_code = EXIT_OK
+    result: dict[str, Any] | None = None
+    error_message: str | None = None
+    try:
+        with runtime_cli.exit_on_termination():
+            result = run_libero_replay(
+                manifest=plan.manifest,
+                replay_manifest=plan.replay_manifest,
+                suite=plan.suite,
+                output_dir=plan.output_dir,
+                no_render=plan.no_render,
+                concurrency=plan.concurrency,
+                replicas=max(1, plan.replicas),
+                policy=plan.policy,
+                checkpoint_path=plan.checkpoint,
+                action_representation=plan.action_representation,
+                settle_steps=plan.settle_steps,
+                max_steps=plan.max_steps,
+                video_mode=plan.video_mode,
+                max_videos=plan.max_videos,
+                trace=plan.trace,
+                gpu_devices=gpu_devices,
+            )
+    except SystemExit as exc:
+        exit_code = exc.code if isinstance(exc.code, int) else EXIT_FAILED
+    except KeyboardInterrupt:
+        exit_code = 128 + 2
+    except Exception as exc:
+        exit_code = EXIT_FAILED
+        error_message = " ".join(str(exc).splitlines())
+        print(f"{PROG} replay {plan.benchmark.value}/{plan.suite}: failed: {error_message}", file=sys.stderr)
+
+    wall_s = round(time.monotonic() - started, 1)
+    summary: dict[str, Any] = {
+        "command": "replay",
+        "diagnostic": True,
+        "official": False,
+        "benchmark": plan.benchmark.value,
+        "suite": plan.suite,
+        "exit_code": exit_code,
+        "output_dir": str(plan.output_dir),
+        "wall_s": wall_s,
+    }
+    if error_message is not None:
+        summary["error"] = error_message
+    if isinstance(result, dict):
+        standard = result.get("result") or {}
+        summary.update(
+            {
+                "episodes": standard.get("episodes"),
+                "successes": standard.get("successes"),
+                "success_rate": standard.get("success_rate"),
+                "replay_s": (result.get("phase_timings") or {}).get("replay_s"),
+                "no_render": plan.no_render,
+            }
+        )
+    if args.json:
+        print(json.dumps(summary, sort_keys=True))
+    elif exit_code == EXIT_OK and summary.get("episodes") is not None:
+        rate = summary.get("success_rate")
+        rate_text = f" ({rate:.1%})" if isinstance(rate, (int, float)) else ""
+        render_tag = ", no-render" if plan.no_render else ""
+        print(
+            f"{PROG} replay {plan.benchmark.value}/{plan.suite}: "
+            f"{summary['successes']}/{summary['episodes']} episodes succeeded{rate_text} "
+            f"[diagnostic{render_tag}; excluded from official aggregation], "
+            f"wall {wall_s:.1f} s; results in {plan.output_dir}",
+            flush=True,
+        )
+    return exit_code
+
+
+# ---------------------------------------------------------------------------------------------------------
 # merge
 
 
@@ -1676,6 +1941,113 @@ def build_parser() -> argparse.ArgumentParser:
     )
     evaluate.add_argument("--json", action="store_true", help="print the final summary as one JSON line")
     evaluate.set_defaults(handler=command_eval)
+
+    replay = commands.add_parser(
+        "replay",
+        help="run opt-in diagnostic replay from supplied initial states and/or action tapes",
+        description="Run diagnostic replay items (custom initial states, settle/horizon overrides, "
+        "Policy-free action tapes, optional --no-render headless physics). Output records are marked "
+        "diagnostic and excluded from official benchmark aggregation and shard merging.",
+    )
+    _benchmark_argument(
+        replay,
+        "benchmark to replay",
+        names=tuple(item.value for item in REPLAY_BENCHMARKS),
+    )
+    replay.add_argument("suite", metavar="SUITE", help="benchmark suite to replay")
+    replay.add_argument(
+        "--replay-manifest",
+        type=Path,
+        required=True,
+        metavar="FILE",
+        help="JSON replay manifest listing diagnostic items (init_state, action_tape, settle_steps, "
+        "max_steps) with SHA-256 digests",
+    )
+    replay.add_argument(
+        "--runtime",
+        type=Path,
+        metavar="DIR",
+        help="the benchmark's runtime directory, or its benchmark-manifest.json "
+        "(default: the runtime `roboscope build` registered, then $ROBOSCOPE_HOME/benchmarks/<benchmark>)",
+    )
+    replay.add_argument(
+        "--output-dir",
+        type=Path,
+        metavar="DIR",
+        help="new or empty directory for diagnostic replay artifacts "
+        "(default: ./roboscope-runs/<benchmark>-<suite>-replay-<time>)",
+    )
+    replay.add_argument(
+        "--no-render",
+        action="store_true",
+        help="run headless without camera rendering (action-tape replay only; requires no GPU)",
+    )
+    replay.add_argument(
+        "--concurrency",
+        type=int,
+        default=1,
+        metavar="K",
+        help="number of replay Worker processes (default: 1)",
+    )
+    replay.add_argument(
+        "--policy",
+        metavar="COMMAND",
+        help="optional Policy command when replaying items without an action_tape; requires --checkpoint",
+    )
+    replay.add_argument(
+        "--checkpoint",
+        type=Path,
+        metavar="PATH",
+        help="local checkpoint file or directory for --policy",
+    )
+    replay.add_argument(
+        "--replicas",
+        type=int,
+        metavar="G",
+        help="number of Policy replicas when --policy is given (default: 1)",
+    )
+    replay.add_argument(
+        "--action-representation",
+        default="libero.delta-eef-v1",
+        metavar="REPR",
+        help="native LIBERO action representation for action tapes (default: libero.delta-eef-v1)",
+    )
+    replay.add_argument(
+        "--settle-steps",
+        type=int,
+        metavar="N",
+        help="default dummy settle steps when an item omits settle_steps (default: manifest value, 10)",
+    )
+    replay.add_argument(
+        "--max-steps",
+        type=int,
+        metavar="N",
+        help="default per-episode step horizon when an item omits max_steps (default: suite horizon)",
+    )
+    replay.add_argument(
+        "--videos",
+        choices=VIDEO_MODES,
+        help="episodes that keep a video in <output-dir>/videos/: none (default), all, failures or "
+        "successes (cannot be combined with --no-render)",
+    )
+    replay.add_argument(
+        "--max-videos",
+        type=int,
+        metavar="N",
+        help="keep at most N videos across replay Workers; needs --videos",
+    )
+    replay.add_argument(
+        "--trace",
+        action="store_true",
+        help="record per-step privileged simulator state in <output-dir>/trace/",
+    )
+    replay.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="validate the replay manifest, SHA-256 digests and arguments and print JSON without running",
+    )
+    replay.add_argument("--json", action="store_true", help="print the final summary as one JSON line")
+    replay.set_defaults(handler=command_replay)
 
     check = commands.add_parser(
         "check", help="check a built benchmark runtime without loading a Policy",
