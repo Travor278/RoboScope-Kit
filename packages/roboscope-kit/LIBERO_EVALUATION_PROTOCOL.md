@@ -357,6 +357,69 @@ clicked step, at `--video-fps` frames per policy step (default 10). When `ffmpeg
 per attempt (15 steps before the decisive step, the decisive step, the last frame) are embedded as JPEGs so the
 PDF shows them too.
 
+### 7.2 Diagnostic replay
+
+`roboscope replay libero <suite> --replay-manifest <file>` runs opt-in diagnostic episodes from a
+checksum-verified initial state and/or action tape without changing `roboscope eval`. It is a
+separate subcommand rather than optional flags on `roboscope eval` so that a diagnostic run can
+never be mistaken for a scored evaluation: `roboscope eval` keeps its exact protocol, work items,
+and `official_result` contract unchanged, while `roboscope replay` always writes `"diagnostic": true`,
+`"official": false`, and `"diagnostic_result"` (omitting `"official_result"`), skips autotuning and
+the run cache, and cannot be merged with `roboscope merge`.
+
+A replay manifest (`schema_version: 1`) lists one or more diagnostic items:
+
+```json
+{
+  "schema_version": 1,
+  "items": [
+    {
+      "item_id": "task-0000-demo-0000",
+      "record_id": "task-0000-demo-0000",
+      "task_id": 0,
+      "init_state": {
+        "path": "states/task_0_demo_0.npy",
+        "index": 0,
+        "sha256": "<64-hex-sha256>"
+      },
+      "action_tape": {
+        "path": "actions/task_0_demo_0.npy",
+        "sha256": "<64-hex-sha256>"
+      },
+      "settle_steps": 0,
+      "max_steps": 98
+    }
+  ]
+}
+```
+
+Supported diagnostic controls (all opt-in):
+
+- **Custom initial state (`init_state`)**: `path` (`.npy`, `.npz`, or `.hdf5`/`.h5` with `key`),
+  non-negative `index`, and required 64-character hexadecimal `sha256`. Both manifest loading and
+  the LIBERO worker verify the SHA-256 digest and reject missing or mismatched digests loudly.
+  When present, the worker aligns the task environment to reset count 0 (matching a freshly seeded
+  environment) and loads the supplied state via `env.set_init_state(...)` instead of indexing the
+  suite's 50 evaluation states.
+- **Per-item `settle_steps` and `max_steps`**: override the worker defaults per item, including
+  `settle_steps: 0` to start immediately from the supplied initial state without dummy settle actions.
+- **Policy-free action tape (`action_tape`)**: `path` (`.npy`, `.npz`, or `.hdf5`/`.h5` with `key`)
+  and required `sha256`. Actions must be finite `float32` or `float64` with shape `(N, 7)` (or
+  `(7,)`) and preserve their exact dtype through `env.step(...)`. When every item supplies an
+  `action_tape`, `--policy` and `--checkpoint` are not required and no Policy process is started.
+  Items without an `action_tape` run against `--policy` and `--checkpoint` as usual.
+- **Headless no-render mode (`--no-render`)**: creates LIBERO's `ControlEnv` with
+  `use_camera_obs=False, has_renderer=False, has_offscreen_renderer=False` and disables MuJoCo
+  OpenGL initialization (`MUJOCO_GL=disabled`), running action-tape replay on CPU without a GPU or
+  camera rendering overhead. `--no-render` cannot be combined with `--policy` or `--videos`.
+
+Every `EvaluationRecord` and `WorkResult` produced with any of these options carries
+`metadata.diagnostic = true`, `metadata.diagnostic_reasons`, and `metadata.final_state` (final
+`qpos`, `qvel`, end-effector pose, and SHA-256 digests). Official aggregation
+(`LiberoBenchmarkAdapter.aggregate`, `LiberoPlusBenchmarkAdapter.aggregate`,
+`aggregate_standard_results`) and shard merging (`roboscope merge`, `merge_shard_results`) refuse
+diagnostic records and results with a `ValueError`.
+
 ## 8. Error contract
 
 Argument, manifest, checkpoint, Policy, runtime, and evaluation failures make the CLI exit nonzero. The

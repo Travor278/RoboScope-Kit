@@ -191,6 +191,11 @@ For LIBERO, the experimental `--trace` and `--repeats N` flags record per-step p
 `<output-dir>/trace/` and rerun each episode `N` times for failure attribution; other benchmarks refuse them
 before loading the Policy, and autotune probes always keep them off. See
 [7.1 Failure attribution](https://github.com/MINT-SJTU/RoboScope-Kit/blob/main/packages/roboscope-kit/LIBERO_EVALUATION_PROTOCOL.md#71-failure-attribution).
+For opt-in diagnostic replay on LIBERO from a checksum-verified initial state and/or Policy-free action tape
+(with per-item `settle_steps`/`max_steps` overrides and optional `--no-render` headless execution, marked
+diagnostic and excluded from official aggregation and `roboscope merge`), use
+`roboscope replay libero <suite> --replay-manifest <file>`; see
+[7.2 Diagnostic replay](https://github.com/MINT-SJTU/RoboScope-Kit/blob/main/packages/roboscope-kit/LIBERO_EVALUATION_PROTOCOL.md#72-diagnostic-replay).
 `roboscope check BENCHMARK [RUNTIME]` runs benchmark-specific runtime checks without
 loading your Policy; some checks create GPU simulator environments. Results, progress, and logs are written
 under `--output-dir`, by default a new `./roboscope-runs/<benchmark>-<suite>-<time>`; `./roboscope-runs` gets
