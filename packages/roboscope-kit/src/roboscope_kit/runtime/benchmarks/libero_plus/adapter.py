@@ -29,6 +29,7 @@ from roboscope_kit.runtime.benchmarks.libero.adapter import (
     stratified_task_ids,
     write_libero_config,
 )
+from roboscope_kit.runtime.benchmarks.libero.replay import require_non_diagnostic_results
 
 
 @dataclass(frozen=True)
@@ -151,6 +152,7 @@ class LiberoPlusBenchmarkAdapter:
         return ProcessSpec(command=command, env=env)
 
     def aggregate(self, results: Sequence[WorkResult]) -> dict[str, Any]:
+        require_non_diagnostic_results(results, "official LIBERO+ aggregation")
         tasks: dict[int, dict[str, Any]] = {}
         inference_wait_s = 0.0
         episode_elapsed_s = 0.0

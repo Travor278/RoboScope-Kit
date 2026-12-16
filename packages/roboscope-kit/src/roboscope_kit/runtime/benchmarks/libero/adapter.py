@@ -25,6 +25,8 @@ from roboscope_kit.runtime.benchmark import (
 from roboscope_kit.runtime.benchmark.kit_path import KIT_PACKAGE, kit_import_root
 from roboscope_kit.runtime.benchmark.video import VIDEOS_DIR, validate_video_options
 
+from .replay import require_non_diagnostic_results
+
 
 def _libero_paths(libero_home: Path) -> dict[str, Path]:
     benchmark_root = libero_home / "libero" / "libero"
@@ -250,6 +252,7 @@ class LiberoBenchmarkAdapter:
         return ProcessSpec(command=command, env=env)
 
     def aggregate(self, results: Sequence[WorkResult]) -> dict[str, Any]:
+        require_non_diagnostic_results(results, "official LIBERO aggregation")
         tasks: dict[int, dict[str, Any]] = {}
         inference_wait_s = 0.0
         episode_elapsed_s = 0.0

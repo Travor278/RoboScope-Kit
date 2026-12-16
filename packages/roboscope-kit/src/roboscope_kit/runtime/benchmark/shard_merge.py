@@ -259,6 +259,8 @@ def _load_shard(shard_dir: Path) -> tuple[dict[str, Any], dict[str, Any]]:
         raise ValueError(f"{shard_dir}: result.json missing (shard run incomplete)")
     shard_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     shard_result = json.loads(result_path.read_text(encoding="utf-8"))
+    if shard_manifest.get("diagnostic") or shard_result.get("diagnostic"):
+        raise ValueError(f"{shard_dir}: diagnostic runs cannot be merged as official evaluation shards")
     if "shard" not in shard_manifest:
         raise ValueError(f"{shard_dir}: manifest.json carries no shard metadata")
     if shard_result.get("result", {}).get("state") != "complete":

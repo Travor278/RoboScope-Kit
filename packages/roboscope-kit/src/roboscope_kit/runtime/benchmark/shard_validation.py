@@ -29,6 +29,10 @@ def validate_shard_set(shards: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     if not shards:
         raise ValueError("no shard results to merge")
     for shard in shards:
+        if shard.get("diagnostic") or (
+            isinstance(shard.get("benchmark"), Mapping) and shard["benchmark"].get("diagnostic")
+        ):
+            raise ValueError("diagnostic runs cannot be merged as official evaluation shards")
         for field in ("benchmark", "result", "official_result"):
             if not isinstance(shard.get(field), Mapping):
                 raise ValueError(f"shard {field} must be an object")

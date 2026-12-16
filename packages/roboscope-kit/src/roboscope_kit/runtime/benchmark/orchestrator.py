@@ -97,6 +97,11 @@ ProgressCallback = Callable[["dict[str, Any]", Sequence[WorkResult]], None]
 
 
 def aggregate_standard_results(results: Sequence[WorkResult], total_records: int) -> dict[str, Any]:
+    for result in results:
+        if result.metadata.get("diagnostic") or any(
+            record.metadata.get("diagnostic") for record in result.records
+        ):
+            raise ValueError("diagnostic records are excluded from official evaluation aggregation")
     records = [record for result in results for record in result.records]
     scored = [record for record in records if record.metadata.get("success_metric") != "return"]
     successes = sum(record.success for record in scored)
